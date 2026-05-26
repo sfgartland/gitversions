@@ -15,10 +15,12 @@ Directory structure:
     │   └── v1.0/                                ← full repo tree at tag v1.0
     │       └── path/to/file.md                  ← file as it was at that tag
     ├── path/to/
-    │   └── file.md/                             ← each tracked file becomes a directory
-    │       ├── v1.0--abc1234--tagged-commit.md  ← tagged version (tag name first)
-    │       ├── def5678--some-change.md          ← regular version
-    │       └── ghi9012--initial-draft.md
+    │   ├── file.md                              ← latest version (incl. deleted files)
+    │   └── .gitversions/                        ← version history for files here
+    │       └── file.md/                         ← each file becomes a version directory
+    │           ├── v1.0--abc1234--tagged.md     ← tagged version
+    │           ├── def5678--some-change.md      ← regular version
+    │           └── ghi9012--initial-draft.md
 
 File metadata:
     - st_mtime/st_ctime set to commit timestamp
@@ -27,9 +29,11 @@ File metadata:
 """
 
 import argparse
+import atexit
 import errno
 import os
 import re
+import signal
 import stat
 import subprocess
 import time
@@ -45,7 +49,8 @@ SLUG_MAX_LEN = 50
 def _git(repo: str, *args: str) -> str:
     """Run a git command and return stdout."""
     result = subprocess.run(
-        ["git", "-C", repo, *args], capture_output=True, text=True
+        ["git", "-c", "core.quotePath=false", "-C", repo, *args],
+        capture_output=True, text=True,
     )
     if result.returncode != 0:
         raise FuseOSError(errno.ENOENT)
@@ -54,7 +59,10 @@ def _git(repo: str, *args: str) -> str:
 
 def _git_bytes(repo: str, *args: str) -> bytes:
     """Run a git command and return raw stdout bytes."""
-    result = subprocess.run(["git", "-C", repo, *args], capture_output=True)
+    result = subprocess.run(
+        ["git", "-c", "core.quotePath=false", "-C", repo, *args],
+        capture_output=True,
+    )
     if result.returncode != 0:
         raise FuseOSError(errno.ENOENT)
     return result.stdout
@@ -76,6 +84,7 @@ class VersionInfo:
     author: str
     subject: str
     filename: str
+    path_at_commit: str = ""
     tags: list[str] = field(default_factory=list)
 
 
@@ -108,7 +117,7 @@ class _TTLCache:
 class GitVersionsFS(Operations):
     def __init__(self, repo: str):
         self.repo = os.path.realpath(repo)
-        self._cache = _TTLCache()
+        self._cache = _TTLCache(maxsize=2048)
         self._mount_time = time.time()
         self._uid = os.getuid()
         self._gid = os.getgid()
@@ -218,10 +227,85 @@ class GitVersionsFS(Operations):
         """List entries at HEAD:tree_path."""
         return self._ls_tree("HEAD", tree_path)
 
+    # --- All-history file listing (includes deleted files) ---
+
+    def _all_paths(self) -> set[str]:
+        """Return all file paths that ever existed across all commits."""
+        cache_key = "all_paths"
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            raw = _git_bytes(
+                self.repo, "log", "--all", "--format=", "--name-only",
+                "--diff-filter=ACDMRT", "-z",
+            )
+        except FuseOSError:
+            return set()
+
+        decoded = raw.decode("utf-8", errors="replace")
+        paths = set(p for p in decoded.split("\0") if p.strip())
+        self._cache.put(cache_key, paths)
+        return paths
+
+    def _all_entries(self, tree_path: str) -> dict[str, str]:
+        """Like _tree_entries but includes deleted files.
+
+        Returns {name: 'tree'|'blob'}.
+        """
+        cache_key = f"all_entries:{tree_path}"
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        all_paths = self._all_paths()
+        prefix = (tree_path + "/") if tree_path else ""
+        entries: dict[str, str] = {}
+
+        for p in all_paths:
+            if prefix and not p.startswith(prefix):
+                continue
+            remainder = p[len(prefix):] if prefix else p
+            if not remainder:
+                continue
+
+            if "/" in remainder:
+                dir_name = remainder.split("/")[0]
+                # Only mark as tree if not already marked as blob
+                # (tree takes priority when both exist)
+                entries[dir_name] = "tree"
+            else:
+                # Direct file — only set if not already a tree
+                if remainder not in entries or entries[remainder] != "tree":
+                    entries[remainder] = "blob"
+
+        self._cache.put(cache_key, entries)
+        return entries
+
+    def _latest_file_info(self, file_path: str) -> VersionInfo | None:
+        """Get the most recent VersionInfo for a file."""
+        versions = self._file_versions(file_path)
+        if not versions:
+            return None
+        return next(iter(versions.values()))
+
+    def _file_exists_at_head(self, file_path: str) -> bool:
+        """Check if a file exists in the HEAD tree."""
+        try:
+            _git(self.repo, "cat-file", "-e", f"HEAD:{file_path}")
+            return True
+        except FuseOSError:
+            return False
+
     # --- File version resolution ---
 
     def _file_versions(self, file_path: str) -> dict[str, VersionInfo]:
-        """Get all committed versions of a file. Returns {filename: VersionInfo}."""
+        """Get all committed versions of a file, tracking renames.
+
+        Uses --name-status to detect renames so that commits before a rename
+        can still be accessed via the file's old path.
+        """
         cache_key = f"versions:{file_path}"
         cached = self._cache.get(cache_key)
         if cached is not None:
@@ -230,8 +314,10 @@ class GitVersionsFS(Operations):
         try:
             raw = _git(
                 self.repo, "log",
-                "--format=%h|%H|%ct|%an|%s",
-                "--follow", "--", file_path,
+                "--follow",
+                "--format=COMMIT:%h|%H|%ct|%an|%s",
+                "--name-status",
+                "--", file_path,
             )
         except FuseOSError:
             return {}
@@ -240,33 +326,78 @@ class GitVersionsFS(Operations):
         tag_map = self._tag_map()
         versions: dict[str, VersionInfo] = {}
 
-        for line in raw.strip().splitlines():
-            if not line:
-                continue
-            parts = line.split("|", 4)
-            if len(parts) < 4:
-                continue
-            short_hash, full_hash = parts[0], parts[1]
-            timestamp = int(parts[2])
-            author = parts[3]
-            subject = parts[4] if len(parts) > 4 else ""
+        # Parse commit blocks: COMMIT line, then name-status lines
+        commits: list[dict] = []
+        current: dict | None = None
+        tracked_path = file_path
 
-            tags = tag_map.get(full_hash, [])
-            slug = _slugify(subject)
+        for line in raw.splitlines():
+            if line.startswith("COMMIT:"):
+                # Finalize previous commit
+                if current is not None:
+                    commits.append(current)
+                parts = line[7:].split("|", 4)
+                if len(parts) < 4:
+                    current = None
+                    continue
+                current = {
+                    "short_hash": parts[0],
+                    "full_hash": parts[1],
+                    "timestamp": int(parts[2]),
+                    "author": parts[3],
+                    "subject": parts[4] if len(parts) > 4 else "",
+                    "path_at_commit": tracked_path,
+                }
+            elif line.strip() and current is not None:
+                # Name-status line: "M\tfile" or "R100\told\tnew"
+                fields = line.split("\t")
+                status = fields[0].strip()
+
+                if status.startswith("R") and len(fields) >= 3:
+                    old_name = fields[1].strip()
+                    new_name = fields[2].strip()
+                    if new_name == tracked_path or old_name == tracked_path:
+                        current["path_at_commit"] = new_name
+                        tracked_path = old_name
+                elif len(fields) >= 2:
+                    fname = fields[1].strip()
+                    if fname == tracked_path:
+                        current["path_at_commit"] = fname
+
+        if current is not None:
+            commits.append(current)
+
+        # Check if file exists at HEAD (first commit = HEAD version)
+        head_exists = self._file_exists_at_head(file_path)
+
+        # Build version entries
+        for i, c in enumerate(commits):
+            tags = tag_map.get(c["full_hash"], [])
+            slug = _slugify(c["subject"])
+            is_head = (i == 0 and head_exists)
 
             if tags:
                 tag_prefix = "+".join(self._safe_tag(t) for t in sorted(tags))
-                filename = f"{tag_prefix}--{short_hash}--{slug}{ext}" if slug else f"{tag_prefix}--{short_hash}{ext}"
+                base = (
+                    f"{tag_prefix}--{c['short_hash']}--{slug}"
+                    if slug else f"{tag_prefix}--{c['short_hash']}"
+                )
             else:
-                filename = f"{short_hash}--{slug}{ext}" if slug else f"{short_hash}{ext}"
+                base = (
+                    f"{c['short_hash']}--{slug}"
+                    if slug else c["short_hash"]
+                )
+
+            filename = f"HEAD--{base}{ext}" if is_head else f"{base}{ext}"
 
             versions[filename] = VersionInfo(
-                short_hash=short_hash,
-                full_hash=full_hash,
-                timestamp=timestamp,
-                author=author,
-                subject=subject,
+                short_hash=c["short_hash"],
+                full_hash=c["full_hash"],
+                timestamp=c["timestamp"],
+                author=c["author"],
+                subject=c["subject"],
                 filename=filename,
+                path_at_commit=c["path_at_commit"],
                 tags=tags,
             )
 
@@ -280,8 +411,12 @@ class GitVersionsFS(Operations):
         Classify a FUSE path:
           ('root',)
           ('dir', tree_path)                       — a git tree directory
-          ('filedir', file_path)                   — a blob shown as version directory
-          ('version', file_path, VersionInfo)      — a specific version of a file
+          ('file', file_path)                      — a readable file (latest version)
+          ('gitversions_root', tree_path)           — .gitversions/ listing
+          ('gitversions_filedir', file_path)        — version directory inside .gitversions
+          ('gitversions_version', file_path, VersionInfo) — specific version file
+          ('gitversions_subdir_link', tree_path, child) — symlink to subdir's .gitversions
+          ('gitversions_working_copy', file_path)       — symlink to working copy
           ('tags_root',)                           — _tags/ listing
           ('tags_tree', tag, tree_path)            — directory within a tag
           ('tags_file', tag, file_path)            — file at a specific tag
@@ -297,12 +432,18 @@ class GitVersionsFS(Operations):
         if parts[0] == "_tags":
             return self._classify_tags(parts[1:])
 
-        # --- Regular version-browsing tree ---
+        # --- Walk the tree using all-history entries (includes deleted files) ---
         tree_path_parts: list[str] = []
 
         for i, part in enumerate(parts):
             current_tree = "/".join(tree_path_parts)
-            entries = self._tree_entries(current_tree)
+
+            # Check for .gitversions virtual directory
+            if part == ".gitversions":
+                remaining = parts[i + 1 :]
+                return self._classify_gitversions(current_tree, remaining)
+
+            entries = self._all_entries(current_tree)
 
             if part not in entries:
                 return ("notfound",)
@@ -311,21 +452,54 @@ class GitVersionsFS(Operations):
                 tree_path_parts.append(part)
                 continue
 
-            # blob — tracked file shown as a version directory
+            # blob — readable file (latest version, including deleted files)
             file_path = "/".join(tree_path_parts + [part])
             remaining = parts[i + 1 :]
 
             if not remaining:
-                return ("filedir", file_path)
-
-            if len(remaining) == 1:
-                versions = self._file_versions(file_path)
-                if remaining[0] in versions:
-                    return ("version", file_path, versions[remaining[0]])
+                return ("file", file_path)
 
             return ("notfound",)
 
         return ("dir", "/".join(tree_path_parts))
+
+    def _classify_gitversions(self, tree_path: str, remaining: list[str]) -> tuple:
+        """Classify paths under .gitversions/.
+
+        Only shows current HEAD files (not deleted). Subdirectories appear
+        as symlinks pointing to that subdirectory's .gitversions/.
+        """
+        if not remaining:
+            return ("gitversions_root", tree_path)
+
+        name = remaining[0]
+        entries = self._tree_entries(tree_path)  # HEAD only
+
+        if name not in entries:
+            return ("notfound",)
+
+        if entries[name] == "tree":
+            if len(remaining) == 1:
+                return ("gitversions_subdir_link", tree_path, name)
+            return ("notfound",)
+
+        # blob — file version directory
+        file_path = f"{tree_path}/{name}" if tree_path else name
+
+        if len(remaining) == 1:
+            return ("gitversions_filedir", file_path)
+
+        if len(remaining) == 2:
+            # Check for working-copy symlink
+            wc_name = f"working-copy{Path(name).suffix}"
+            if remaining[1] == wc_name:
+                return ("gitversions_working_copy", file_path)
+
+            versions = self._file_versions(file_path)
+            if remaining[1] in versions:
+                return ("gitversions_version", file_path, versions[remaining[1]])
+
+        return ("notfound",)
 
     def _classify_tags(self, parts: list[str]) -> tuple:
         """Classify paths under _tags/."""
@@ -389,6 +563,18 @@ class GitVersionsFS(Operations):
             "st_ctime": mtime,
         }
 
+    def _symlink_stat(self, target: str):
+        return {
+            "st_mode": stat.S_IFLNK | 0o777,
+            "st_nlink": 1,
+            "st_uid": self._uid,
+            "st_gid": self._gid,
+            "st_size": len(target.encode("utf-8")),
+            "st_atime": self._mount_time,
+            "st_mtime": self._mount_time,
+            "st_ctime": self._mount_time,
+        }
+
     def _blob_size(self, ref: str, file_path: str) -> int:
         """Get file size efficiently via git cat-file -s."""
         try:
@@ -403,10 +589,26 @@ class GitVersionsFS(Operations):
         cls = self._classify(path)
         kind = cls[0]
 
-        if kind in ("root", "dir", "tags_root"):
+        if kind in ("root", "dir", "tags_root", "gitversions_root"):
             return self._dir_stat()
 
-        if kind == "filedir":
+        if kind == "gitversions_subdir_link":
+            child = cls[2]
+            target = f"../{child}/.gitversions"
+            return self._symlink_stat(target)
+
+        if kind == "gitversions_working_copy":
+            target = os.path.join(self.repo, cls[1])
+            return self._symlink_stat(target)
+
+        if kind == "file":
+            vinfo = self._latest_file_info(cls[1])
+            if vinfo is None:
+                return self._file_stat(0, mtime=self._mount_time)
+            size = self._blob_size(vinfo.full_hash, vinfo.path_at_commit)
+            return self._file_stat(size, mtime=float(vinfo.timestamp))
+
+        if kind == "gitversions_filedir":
             versions = self._file_versions(cls[1])
             if versions:
                 newest = next(iter(versions.values()))
@@ -417,9 +619,9 @@ class GitVersionsFS(Operations):
             tag = cls[1]
             return self._dir_stat(mtime=self._tag_timestamp(tag))
 
-        if kind == "version":
-            _, file_path, vinfo = cls
-            size = self._blob_size(vinfo.full_hash, file_path)
+        if kind == "gitversions_version":
+            _, _file_path, vinfo = cls
+            size = self._blob_size(vinfo.full_hash, vinfo.path_at_commit)
             return self._file_stat(size, mtime=float(vinfo.timestamp))
 
         if kind == "tags_file":
@@ -438,20 +640,30 @@ class GitVersionsFS(Operations):
         kind = cls[0]
 
         if kind == "root":
-            # Regular tree entries plus _tags virtual dir
-            entries = self._tree_entries("")
+            entries = self._all_entries("")
             for name in sorted(entries.keys()):
                 yield name
+            yield ".gitversions"
             if self._tags_list():
                 yield "_tags"
 
         elif kind == "dir":
-            entries = self._tree_entries(cls[1])
+            entries = self._all_entries(cls[1])
             for name in sorted(entries.keys()):
                 yield name
+            yield ".gitversions"
 
-        elif kind == "filedir":
-            versions = self._file_versions(cls[1])
+        elif kind == "gitversions_root":
+            tree_path = cls[1]
+            entries = self._tree_entries(tree_path)  # HEAD only
+            for name in sorted(entries.keys()):
+                yield name  # blobs as version dirs, trees as symlinks
+
+        elif kind == "gitversions_filedir":
+            file_path = cls[1]
+            ext = Path(file_path).suffix
+            yield f"working-copy{ext}"
+            versions = self._file_versions(file_path)
             for filename in versions:
                 yield filename
 
@@ -469,10 +681,19 @@ class GitVersionsFS(Operations):
         cls = self._classify(path)
         kind = cls[0]
 
-        if kind == "version":
-            _, file_path, vinfo = cls
+        if kind == "file":
+            vinfo = self._latest_file_info(cls[1])
+            if vinfo is None:
+                return b""
             content = _git_bytes(
-                self.repo, "show", f"{vinfo.full_hash}:{file_path}"
+                self.repo, "show", f"{vinfo.full_hash}:{vinfo.path_at_commit}"
+            )
+            return content[offset : offset + size]
+
+        if kind == "gitversions_version":
+            _, _file_path, vinfo = cls
+            content = _git_bytes(
+                self.repo, "show", f"{vinfo.full_hash}:{vinfo.path_at_commit}"
             )
             return content[offset : offset + size]
 
@@ -482,6 +703,15 @@ class GitVersionsFS(Operations):
             return content[offset : offset + size]
 
         raise FuseOSError(errno.ENOENT)
+
+    def readlink(self, path):
+        cls = self._classify(path)
+        if cls[0] == "gitversions_subdir_link":
+            child = cls[2]
+            return f"../{child}/.gitversions"
+        if cls[0] == "gitversions_working_copy":
+            return os.path.join(self.repo, cls[1])
+        raise FuseOSError(errno.EINVAL)
 
     def open(self, path, flags):
         if (flags & os.O_ACCMODE) != os.O_RDONLY:
@@ -493,7 +723,7 @@ class GitVersionsFS(Operations):
     def getxattr(self, path, name, position=0):
         cls = self._classify(path)
 
-        if cls[0] == "version":
+        if cls[0] == "gitversions_version":
             vinfo = cls[2]
             attrs = {
                 "user.git.hash": vinfo.full_hash,
@@ -506,6 +736,21 @@ class GitVersionsFS(Operations):
             }
             if name in attrs:
                 return attrs[name].encode("utf-8")
+
+        elif cls[0] == "file":
+            vinfo = self._latest_file_info(cls[1])
+            if vinfo:
+                attrs = {
+                    "user.git.hash": vinfo.full_hash,
+                    "user.git.subject": vinfo.subject,
+                    "user.git.author": vinfo.author,
+                    "user.git.date": time.strftime(
+                        "%Y-%m-%dT%H:%M:%S%z", time.localtime(vinfo.timestamp)
+                    ),
+                    "user.git.tags": ", ".join(vinfo.tags) if vinfo.tags else "",
+                }
+                if name in attrs:
+                    return attrs[name].encode("utf-8")
 
         elif cls[0] == "tags_file":
             tag = cls[1]
@@ -523,7 +768,7 @@ class GitVersionsFS(Operations):
 
     def listxattr(self, path):
         cls = self._classify(path)
-        if cls[0] == "version":
+        if cls[0] in ("gitversions_version", "file"):
             return [
                 "user.git.hash", "user.git.subject", "user.git.author",
                 "user.git.date", "user.git.tags",
@@ -541,6 +786,71 @@ class GitVersionsFS(Operations):
     chmod = chown = truncate = symlink = link = utimens = _readonly
 
 
+def _get_repo_dirs(repo: str) -> list[str]:
+    """Get all directories in HEAD tree."""
+    result = subprocess.run(
+        ["git", "-C", repo, "ls-tree", "-r", "-d", "--name-only", "HEAD"],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        return []
+    return [d for d in result.stdout.splitlines() if d.strip()]
+
+
+def _create_symlinks(repo: str, mountpoint: str) -> list[str]:
+    """Create .gitversions symlinks in repo root and every subdirectory."""
+    created: list[str] = []
+
+    # Collect all dirs: repo root ("") + git subdirectories
+    dirs = [""] + _get_repo_dirs(repo)
+
+    for tree_path in dirs:
+        dir_abs = os.path.join(repo, tree_path) if tree_path else repo
+        symlink_path = os.path.join(dir_abs, ".gitversions")
+        mount_target = os.path.join(mountpoint, tree_path, ".gitversions")
+        target = os.path.relpath(mount_target, dir_abs)
+
+        # Don't clobber a real file/directory
+        if os.path.exists(symlink_path) and not os.path.islink(symlink_path):
+            continue
+
+        # Remove stale symlink
+        if os.path.islink(symlink_path):
+            os.unlink(symlink_path)
+
+        try:
+            os.symlink(target, symlink_path)
+            created.append(symlink_path)
+        except OSError:
+            pass
+
+    return created
+
+
+def _remove_symlinks(symlinks: list[str]) -> None:
+    """Remove all .gitversions symlinks we created."""
+    for path in symlinks:
+        try:
+            if os.path.islink(path):
+                os.unlink(path)
+        except OSError:
+            pass
+
+
+def _cleanup_stale_symlinks(repo: str, mountpoint: str) -> None:
+    """Remove any .gitversions symlinks pointing into our mountpoint."""
+    gv_marker = os.path.join(mountpoint, "")
+    for dirpath, dirnames, _filenames in os.walk(repo):
+        # Don't walk into .git
+        if ".git" in dirnames:
+            dirnames.remove(".git")
+        candidate = os.path.join(dirpath, ".gitversions")
+        if os.path.islink(candidate):
+            link_target = os.path.realpath(candidate)
+            if link_target.startswith(gv_marker):
+                os.unlink(candidate)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Mount git history as a read-only FUSE filesystem"
@@ -549,6 +859,10 @@ def main():
     parser.add_argument("mountpoint", help="Where to mount the filesystem")
     parser.add_argument(
         "-f", "--foreground", action="store_true", help="Run in foreground"
+    )
+    parser.add_argument(
+        "--no-symlink", action="store_true",
+        help="Don't create .gitversions symlinks in repo directories",
     )
     args = parser.parse_args()
 
@@ -560,6 +874,27 @@ def main():
         raise SystemExit(1)
 
     os.makedirs(mountpoint, exist_ok=True)
+
+    # Clean up any stale symlinks from a previous run
+    _cleanup_stale_symlinks(repo, mountpoint)
+
+    created_symlinks: list[str] = []
+
+    def cleanup():
+        _remove_symlinks(created_symlinks)
+
+    atexit.register(cleanup)
+
+    def handle_term(*_):
+        cleanup()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, handle_term)
+
+    # Create .gitversions symlinks in every repo directory
+    if not args.no_symlink:
+        created_symlinks = _create_symlinks(repo, mountpoint)
+        print(f"Created {len(created_symlinks)} .gitversions symlinks")
 
     print(f"Mounting git versions of {repo} at {mountpoint}")
     if not args.foreground:
@@ -573,6 +908,9 @@ def main():
         allow_other=False,
         nothreads=True,
     )
+
+    # FUSE loop exited (unmount) — clean up
+    cleanup()
 
 
 if __name__ == "__main__":

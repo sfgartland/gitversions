@@ -2,7 +2,7 @@
 
 A read-only FUSE filesystem that exposes the full commit history of every file in a git repository as a browsable directory tree.
 
-Each tracked file becomes a folder containing all its committed versions — named with the commit hash and message — accessible to any tool that can read files: editors, diff utilities, file managers, grep, scripts.
+Files in the mount are directly readable (showing their latest version), and each directory contains a `.gitversions/` folder with the full commit history of every file — named with the commit hash and message — accessible to any tool that can read files: editors, diff utilities, file managers, grep, scripts. Convenience symlinks are created in your actual repo directories so you can `cd .gitversions` from anywhere.
 
 ## The problem
 
@@ -24,6 +24,15 @@ In academic writing — drafting papers, maintaining research notes, revising af
 ## How it works
 
 ```
+repo/
+├── .gitversions → .git/versions/.gitversions   ← symlink (auto-created)
+├── drafts/
+│   ├── .gitversions → ../.git/versions/drafts/.gitversions
+│   └── paper.md
+└── sources/
+    ├── .gitversions → ../.git/versions/sources/.gitversions
+    └── @Kant-1781-critique.md
+
 .git/versions/                              ← mount point
 ├── _tags/
 │   ├── submission/                         ← full repo tree at tag "submission"
@@ -31,18 +40,33 @@ In academic writing — drafting papers, maintaining research notes, revising af
 │   └── after-feedback/
 │       └── paper.md
 ├── sources/
-│   └── @Kant-1781-critique.md/             ← each file becomes a directory
-│       ├── abc1234--initial-notes.md       ← version per commit
-│       ├── def5678--expanded-analysis.md
-│       └── submission--ghi9012--final.md   ← tagged versions show tag name
+│   ├── @Kant-1781-critique.md              ← readable file (latest version)
+│   ├── deleted-file.md                     ← deleted files still accessible
+│   └── .gitversions/                       ← version history for this directory
+│       ├── @Kant-1781-critique.md/         ← version directory per file
+│       │   ├── abc1234--initial-notes.md   ← version per commit
+│       │   └── submission--ghi9012--final.md  ← tagged versions show tag name
+│       └── authors/                        ← subdirs are symlinks for navigation
+│           → ../authors/.gitversions
 └── drafts/
-    └── paper.md/
-        ├── submission--abc1234--submit-v1.md
-        ├── def5678--revisions-after-review.md
-        └── ghi9012--first-draft.md
+    ├── paper.md                            ← readable file
+    └── .gitversions/
+        └── paper.md/
+            ├── submission--abc1234--submit-v1.md
+            ├── def5678--revisions-after-review.md
+            └── ghi9012--first-draft.md
 ```
 
 **Nothing is stored on disk.** All file content is served on-demand via `git show`. Directory listings are resolved lazily from `git ls-tree` and `git log`. Results are cached in memory with a 5-second TTL so new commits appear quickly.
+
+### Navigation
+
+Each directory in your repo gets a `.gitversions` symlink pointing into the FUSE mount. From any directory, `cd .gitversions` gives you:
+
+- **File version directories**: each file becomes a folder of its versions
+- **Subdirectory symlinks**: navigate into child directories' histories seamlessly
+- **`working-copy.<ext>`**: symlink pointing to the actual file in your repo
+- **`HEAD--` prefix**: the version matching the current HEAD is clearly marked
 
 ### File metadata
 
@@ -95,40 +119,54 @@ gitversions /path/to/repo /path/to/repo/.git/versions
 # Mount in foreground (for debugging)
 gitversions /path/to/repo /path/to/repo/.git/versions --foreground
 
+# Mount without creating .gitversions symlinks
+gitversions /path/to/repo /path/to/repo/.git/versions --no-symlink
+
 # Unmount
 fusermount -u /path/to/repo/.git/versions
 ```
 
+On mount, `.gitversions` symlinks are automatically created in the repo root and every subdirectory. They are cleaned up on unmount/exit.
+
 ### Browse versions
 
 ```bash
-# List all versions of a file
-ls .git/versions/path/to/file.md/
+# From any directory in your repo, access version history
+cd .gitversions
+ls                              # files and subdirectory links
+ls paper.md/                    # all versions of paper.md
+
+# Navigate into subdirectories (symlinks chain through)
+ls .gitversions/sources/        # follows symlink to sources' history
+
+# Or access via the mount directly
+ls .git/versions/path/to/file.md          # read latest version
+ls .git/versions/.gitversions/file.md/    # list all versions
 
 # Open a specific version in your editor
-hx .git/versions/notes/idea.md/abc1234--first-draft.md
+hx .gitversions/notes/idea.md/abc1234--first-draft.md
 
 # Read an old version
-cat .git/versions/paper.md/def5678--submitted-version.md
+cat .gitversions/paper.md/def5678--submitted-version.md
 ```
 
 ### Compare versions
 
 ```bash
 # Diff two versions with any diff tool
-diff .git/versions/paper.md/abc1234--draft-1.md \
-     .git/versions/paper.md/def5678--draft-2.md
+diff .gitversions/paper.md/abc1234--draft-1.md \
+     .gitversions/paper.md/def5678--draft-2.md
 
 # Side-by-side in vimdiff
-vimdiff .git/versions/paper.md/abc1234--draft-1.md \
-        .git/versions/paper.md/def5678--final.md
+vimdiff .gitversions/paper.md/abc1234--draft-1.md \
+        .gitversions/paper.md/def5678--final.md
 ```
 
 ### Search across history
 
 ```bash
 # Find when a concept was added
-grep -l "phenomenology" .git/versions/notes/idea.md/*
+grep -l "phenomenology" .gitversions/notes/idea.md/*
 
 # Search all versions of all files in a directory
 grep -r "Heidegger" .git/versions/sources/
@@ -147,23 +185,23 @@ ls .git/versions/_tags/submission/
 cat .git/versions/_tags/after-feedback/paper.md
 
 # Tagged versions are visible in per-file listings
-ls .git/versions/paper.md/ | grep submission
+ls .gitversions/paper.md/ | grep submission
 ```
 
 ### Query metadata
 
 ```bash
 # Show all extended attributes on a version
-getfattr -d .git/versions/paper.md/abc1234--some-change.md
+getfattr -d .gitversions/paper.md/abc1234--some-change.md
 
 # Get just the commit message
-getfattr -n user.git.subject .git/versions/paper.md/abc1234--some-change.md
+getfattr -n user.git.subject .gitversions/paper.md/abc1234--some-change.md
 
 # Get the commit date
-getfattr -n user.git.date .git/versions/paper.md/abc1234--some-change.md
+getfattr -n user.git.date .gitversions/paper.md/abc1234--some-change.md
 
 # Check file timestamps (shows commit dates)
-ls -lt .git/versions/paper.md/
+ls -lt .gitversions/paper.md/
 ```
 
 ### systemd user service
@@ -178,6 +216,7 @@ After=local-fs.target
 
 [Service]
 Type=simple
+ExecStartPre=-/usr/bin/fusermount -u %h/repo/.git/versions
 ExecStartPre=/usr/bin/mkdir -p %h/repo/.git/versions
 ExecStart=%h/.local/bin/gitversions %h/repo %h/repo/.git/versions --foreground
 ExecStop=/usr/bin/fusermount -u %h/repo/.git/versions
@@ -188,6 +227,8 @@ RestartSec=5
 WantedBy=default.target
 ```
 
+The `fusermount -u` in `ExecStartPre` (with `-` prefix to ignore failure) cleans up stale mounts from previous crashes.
+
 ```bash
 systemctl --user daemon-reload
 systemctl --user enable --now gitversions
@@ -196,9 +237,10 @@ systemctl --user enable --now gitversions
 ## Limitations
 
 - **Read-only**: writes return `EROFS`. This is by design — git history is immutable.
-- **HEAD-based tree**: the directory structure mirrors the current `HEAD`. Files that were deleted or renamed won't appear as browsable directories (though their content is still accessible via `_tags/` if tagged, or through other files' version histories).
+- **Main tree includes deleted files**: the top-level directory structure shows all files that ever existed (including deleted ones). The `.gitversions/` directories only show current HEAD files.
 - **No Windows support**: requires FUSE (Linux kernel module or macFUSE on macOS). Windows would need WinFsp with a different Python binding.
 - **Single-threaded**: uses `nothreads=True` for simplicity. Fine for interactive use on small-to-medium repos.
+- **Symlinks require repo write access**: `.gitversions` symlinks are created in the actual repo. Use `--no-symlink` if the repo is read-only.
 
 ## How it compares
 
