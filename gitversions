@@ -1,0 +1,579 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["fusepy"]
+# ///
+"""
+gitversions — read-only FUSE filesystem exposing all committed versions of git-tracked files.
+
+Usage:
+    gitversions <repo-path> <mount-point> [--foreground]
+
+Directory structure:
+    mount/
+    ├── _tags/
+    │   └── v1.0/                                ← full repo tree at tag v1.0
+    │       └── path/to/file.md                  ← file as it was at that tag
+    ├── path/to/
+    │   └── file.md/                             ← each tracked file becomes a directory
+    │       ├── v1.0--abc1234--tagged-commit.md  ← tagged version (tag name first)
+    │       ├── def5678--some-change.md          ← regular version
+    │       └── ghi9012--initial-draft.md
+
+File metadata:
+    - st_mtime/st_ctime set to commit timestamp
+    - Extended attributes: user.git.hash, user.git.subject, user.git.author,
+      user.git.date, user.git.tags
+"""
+
+import argparse
+import errno
+import os
+import re
+import stat
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from fuse import FUSE, FuseOSError, Operations
+
+CACHE_TTL = 5.0
+SLUG_MAX_LEN = 50
+
+
+def _git(repo: str, *args: str) -> str:
+    """Run a git command and return stdout."""
+    result = subprocess.run(
+        ["git", "-C", repo, *args], capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        raise FuseOSError(errno.ENOENT)
+    return result.stdout
+
+
+def _git_bytes(repo: str, *args: str) -> bytes:
+    """Run a git command and return raw stdout bytes."""
+    result = subprocess.run(["git", "-C", repo, *args], capture_output=True)
+    if result.returncode != 0:
+        raise FuseOSError(errno.ENOENT)
+    return result.stdout
+
+
+def _slugify(text: str, max_len: int = SLUG_MAX_LEN) -> str:
+    """Turn a commit message into a filename-safe slug."""
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    if len(slug) > max_len:
+        slug = slug[:max_len].rsplit("-", 1)[0]
+    return slug
+
+
+@dataclass
+class VersionInfo:
+    short_hash: str
+    full_hash: str
+    timestamp: int
+    author: str
+    subject: str
+    filename: str
+    tags: list[str] = field(default_factory=list)
+
+
+class _TTLCache:
+    """Simple dict-based cache with per-entry TTL expiry."""
+
+    def __init__(self, maxsize: int = 512, ttl: float = CACHE_TTL):
+        self._ttl = ttl
+        self._timestamps: dict[str, float] = {}
+        self._cache: dict[str, object] = {}
+        self._maxsize = maxsize
+
+    def get(self, key: str):
+        ts = self._timestamps.get(key)
+        if ts is not None and (time.monotonic() - ts) < self._ttl:
+            return self._cache.get(key)
+        self._timestamps.pop(key, None)
+        self._cache.pop(key, None)
+        return None
+
+    def put(self, key: str, value: object):
+        if len(self._cache) >= self._maxsize and key not in self._cache:
+            oldest_key = min(self._timestamps, key=self._timestamps.get)
+            del self._timestamps[oldest_key]
+            del self._cache[oldest_key]
+        self._cache[key] = value
+        self._timestamps[key] = time.monotonic()
+
+
+class GitVersionsFS(Operations):
+    def __init__(self, repo: str):
+        self.repo = os.path.realpath(repo)
+        self._cache = _TTLCache()
+        self._mount_time = time.time()
+        self._uid = os.getuid()
+        self._gid = os.getgid()
+
+    # --- Tag resolution ---
+
+    def _tag_map(self) -> dict[str, list[str]]:
+        """Returns {full_commit_hash: [tag_names]}."""
+        cache_key = "tag_map"
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            # %(objectname) is the tag object (or commit for lightweight tags)
+            # %(*objectname) is the dereferenced commit for annotated tags
+            raw = _git(
+                self.repo, "tag", "-l",
+                "--format=%(objectname)|%(*objectname)|%(refname:short)",
+            )
+        except FuseOSError:
+            return {}
+
+        tag_map: dict[str, list[str]] = {}
+        for line in raw.strip().splitlines():
+            if not line:
+                continue
+            parts = line.split("|", 2)
+            tag_obj = parts[0].strip()
+            deref = parts[1].strip() if len(parts) > 1 else ""
+            tag_name = parts[2].strip() if len(parts) > 2 else ""
+            # Annotated tags: deref is the commit; lightweight: tag_obj is the commit
+            commit_hash = deref if deref else tag_obj
+            if commit_hash and tag_name:
+                tag_map.setdefault(commit_hash, []).append(tag_name)
+
+        self._cache.put(cache_key, tag_map)
+        return tag_map
+
+    @staticmethod
+    def _safe_tag(tag: str) -> str:
+        """Replace / in tag names with __ for filesystem display."""
+        return tag.replace("/", "__")
+
+    @staticmethod
+    def _real_tag(safe: str) -> str:
+        """Reverse _safe_tag: __ back to /."""
+        return safe.replace("__", "/")
+
+    def _tags_list(self) -> list[str]:
+        """Return all tag names (original, with slashes)."""
+        cache_key = "tags_list"
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            raw = _git(self.repo, "tag", "-l")
+        except FuseOSError:
+            return []
+
+        tags = [t for t in raw.strip().splitlines() if t]
+        self._cache.put(cache_key, tags)
+        return tags
+
+    def _tag_timestamp(self, tag: str) -> float:
+        """Get the commit timestamp of a tag."""
+        cache_key = f"tag_ts:{tag}"
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return cached
+        try:
+            raw = _git(self.repo, "log", "-1", "--format=%ct", tag)
+            ts = float(raw.strip())
+        except (FuseOSError, ValueError):
+            ts = self._mount_time
+        self._cache.put(cache_key, ts)
+        return ts
+
+    # --- Git tree resolution ---
+
+    def _ls_tree(self, ref: str, tree_path: str) -> dict[str, str]:
+        """List entries at ref:tree_path. Returns {name: 'tree'|'blob'}."""
+        cache_key = f"ls_tree:{ref}:{tree_path}"
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        ls_arg = ref if tree_path == "" else f"{ref}:{tree_path}"
+        try:
+            raw = _git(self.repo, "ls-tree", ls_arg)
+        except FuseOSError:
+            return {}
+
+        entries = {}
+        for line in raw.strip().splitlines():
+            if not line:
+                continue
+            meta, name = line.split("\t", 1)
+            obj_type = meta.split()[1]
+            entries[name] = obj_type
+
+        self._cache.put(cache_key, entries)
+        return entries
+
+    def _tree_entries(self, tree_path: str) -> dict[str, str]:
+        """List entries at HEAD:tree_path."""
+        return self._ls_tree("HEAD", tree_path)
+
+    # --- File version resolution ---
+
+    def _file_versions(self, file_path: str) -> dict[str, VersionInfo]:
+        """Get all committed versions of a file. Returns {filename: VersionInfo}."""
+        cache_key = f"versions:{file_path}"
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            raw = _git(
+                self.repo, "log",
+                "--format=%h|%H|%ct|%an|%s",
+                "--follow", "--", file_path,
+            )
+        except FuseOSError:
+            return {}
+
+        ext = Path(file_path).suffix
+        tag_map = self._tag_map()
+        versions: dict[str, VersionInfo] = {}
+
+        for line in raw.strip().splitlines():
+            if not line:
+                continue
+            parts = line.split("|", 4)
+            if len(parts) < 4:
+                continue
+            short_hash, full_hash = parts[0], parts[1]
+            timestamp = int(parts[2])
+            author = parts[3]
+            subject = parts[4] if len(parts) > 4 else ""
+
+            tags = tag_map.get(full_hash, [])
+            slug = _slugify(subject)
+
+            if tags:
+                tag_prefix = "+".join(self._safe_tag(t) for t in sorted(tags))
+                filename = f"{tag_prefix}--{short_hash}--{slug}{ext}" if slug else f"{tag_prefix}--{short_hash}{ext}"
+            else:
+                filename = f"{short_hash}--{slug}{ext}" if slug else f"{short_hash}{ext}"
+
+            versions[filename] = VersionInfo(
+                short_hash=short_hash,
+                full_hash=full_hash,
+                timestamp=timestamp,
+                author=author,
+                subject=subject,
+                filename=filename,
+                tags=tags,
+            )
+
+        self._cache.put(cache_key, versions)
+        return versions
+
+    # --- Path classification ---
+
+    def _classify(self, path: str) -> tuple:
+        """
+        Classify a FUSE path:
+          ('root',)
+          ('dir', tree_path)                       — a git tree directory
+          ('filedir', file_path)                   — a blob shown as version directory
+          ('version', file_path, VersionInfo)      — a specific version of a file
+          ('tags_root',)                           — _tags/ listing
+          ('tags_tree', tag, tree_path)            — directory within a tag
+          ('tags_file', tag, file_path)            — file at a specific tag
+          ('notfound',)
+        """
+        path = path.lstrip("/")
+        if path == "":
+            return ("root",)
+
+        parts = path.split("/")
+
+        # --- _tags/ virtual directory ---
+        if parts[0] == "_tags":
+            return self._classify_tags(parts[1:])
+
+        # --- Regular version-browsing tree ---
+        tree_path_parts: list[str] = []
+
+        for i, part in enumerate(parts):
+            current_tree = "/".join(tree_path_parts)
+            entries = self._tree_entries(current_tree)
+
+            if part not in entries:
+                return ("notfound",)
+
+            if entries[part] == "tree":
+                tree_path_parts.append(part)
+                continue
+
+            # blob — tracked file shown as a version directory
+            file_path = "/".join(tree_path_parts + [part])
+            remaining = parts[i + 1 :]
+
+            if not remaining:
+                return ("filedir", file_path)
+
+            if len(remaining) == 1:
+                versions = self._file_versions(file_path)
+                if remaining[0] in versions:
+                    return ("version", file_path, versions[remaining[0]])
+
+            return ("notfound",)
+
+        return ("dir", "/".join(tree_path_parts))
+
+    def _classify_tags(self, parts: list[str]) -> tuple:
+        """Classify paths under _tags/."""
+        if not parts:
+            return ("tags_root",)
+
+        # parts[0] is the safe tag name (slashes replaced with __)
+        tag_name = self._real_tag(parts[0])
+        if tag_name not in self._tags_list():
+            return ("notfound",)
+
+        remaining = parts[1:]
+        if not remaining:
+            return ("tags_tree", tag_name, "")
+
+        # Walk the tree at this tag
+        tree_parts: list[str] = []
+        for j, part in enumerate(remaining):
+            current_tree = "/".join(tree_parts)
+            entries = self._ls_tree(tag_name, current_tree)
+
+            if part not in entries:
+                return ("notfound",)
+
+            if entries[part] == "tree":
+                tree_parts.append(part)
+                continue
+
+            if entries[part] == "blob":
+                file_path = "/".join(tree_parts + [part])
+                if j == len(remaining) - 1:
+                    return ("tags_file", tag_name, file_path)
+                return ("notfound",)
+
+        return ("tags_tree", tag_name, "/".join(tree_parts))
+
+    # --- Stat helpers ---
+
+    def _dir_stat(self, mtime=None):
+        t = mtime or self._mount_time
+        return {
+            "st_mode": stat.S_IFDIR | 0o555,
+            "st_nlink": 2,
+            "st_uid": self._uid,
+            "st_gid": self._gid,
+            "st_size": 0,
+            "st_atime": t,
+            "st_mtime": t,
+            "st_ctime": t,
+        }
+
+    def _file_stat(self, size: int, mtime: float):
+        return {
+            "st_mode": stat.S_IFREG | 0o444,
+            "st_nlink": 1,
+            "st_uid": self._uid,
+            "st_gid": self._gid,
+            "st_size": size,
+            "st_atime": mtime,
+            "st_mtime": mtime,
+            "st_ctime": mtime,
+        }
+
+    def _blob_size(self, ref: str, file_path: str) -> int:
+        """Get file size efficiently via git cat-file -s."""
+        try:
+            raw = _git(self.repo, "cat-file", "-s", f"{ref}:{file_path}")
+            return int(raw.strip())
+        except (FuseOSError, ValueError):
+            return 0
+
+    # --- FUSE operations ---
+
+    def getattr(self, path, fh=None):
+        cls = self._classify(path)
+        kind = cls[0]
+
+        if kind in ("root", "dir", "tags_root"):
+            return self._dir_stat()
+
+        if kind == "filedir":
+            versions = self._file_versions(cls[1])
+            if versions:
+                newest = next(iter(versions.values()))
+                return self._dir_stat(mtime=float(newest.timestamp))
+            return self._dir_stat()
+
+        if kind == "tags_tree":
+            tag = cls[1]
+            return self._dir_stat(mtime=self._tag_timestamp(tag))
+
+        if kind == "version":
+            _, file_path, vinfo = cls
+            size = self._blob_size(vinfo.full_hash, file_path)
+            return self._file_stat(size, mtime=float(vinfo.timestamp))
+
+        if kind == "tags_file":
+            tag, file_path = cls[1], cls[2]
+            ts = self._tag_timestamp(tag)
+            size = self._blob_size(tag, file_path)
+            return self._file_stat(size, mtime=ts)
+
+        raise FuseOSError(errno.ENOENT)
+
+    def readdir(self, path, fh):
+        yield "."
+        yield ".."
+
+        cls = self._classify(path)
+        kind = cls[0]
+
+        if kind == "root":
+            # Regular tree entries plus _tags virtual dir
+            entries = self._tree_entries("")
+            for name in sorted(entries.keys()):
+                yield name
+            if self._tags_list():
+                yield "_tags"
+
+        elif kind == "dir":
+            entries = self._tree_entries(cls[1])
+            for name in sorted(entries.keys()):
+                yield name
+
+        elif kind == "filedir":
+            versions = self._file_versions(cls[1])
+            for filename in versions:
+                yield filename
+
+        elif kind == "tags_root":
+            for tag in sorted(self._tags_list()):
+                yield self._safe_tag(tag)
+
+        elif kind == "tags_tree":
+            tag, tree_path = cls[1], cls[2]
+            entries = self._ls_tree(tag, tree_path)
+            for name in sorted(entries.keys()):
+                yield name
+
+    def read(self, path, size, offset, fh):
+        cls = self._classify(path)
+        kind = cls[0]
+
+        if kind == "version":
+            _, file_path, vinfo = cls
+            content = _git_bytes(
+                self.repo, "show", f"{vinfo.full_hash}:{file_path}"
+            )
+            return content[offset : offset + size]
+
+        if kind == "tags_file":
+            tag, file_path = cls[1], cls[2]
+            content = _git_bytes(self.repo, "show", f"{tag}:{file_path}")
+            return content[offset : offset + size]
+
+        raise FuseOSError(errno.ENOENT)
+
+    def open(self, path, flags):
+        if (flags & os.O_ACCMODE) != os.O_RDONLY:
+            raise FuseOSError(errno.EROFS)
+        return 0
+
+    # --- Extended attributes ---
+
+    def getxattr(self, path, name, position=0):
+        cls = self._classify(path)
+
+        if cls[0] == "version":
+            vinfo = cls[2]
+            attrs = {
+                "user.git.hash": vinfo.full_hash,
+                "user.git.subject": vinfo.subject,
+                "user.git.author": vinfo.author,
+                "user.git.date": time.strftime(
+                    "%Y-%m-%dT%H:%M:%S%z", time.localtime(vinfo.timestamp)
+                ),
+                "user.git.tags": ", ".join(vinfo.tags) if vinfo.tags else "",
+            }
+            if name in attrs:
+                return attrs[name].encode("utf-8")
+
+        elif cls[0] == "tags_file":
+            tag = cls[1]
+            ts = self._tag_timestamp(tag)
+            attrs = {
+                "user.git.tag": tag,
+                "user.git.date": time.strftime(
+                    "%Y-%m-%dT%H:%M:%S%z", time.localtime(ts)
+                ),
+            }
+            if name in attrs:
+                return attrs[name].encode("utf-8")
+
+        raise FuseOSError(errno.ENODATA)
+
+    def listxattr(self, path):
+        cls = self._classify(path)
+        if cls[0] == "version":
+            return [
+                "user.git.hash", "user.git.subject", "user.git.author",
+                "user.git.date", "user.git.tags",
+            ]
+        if cls[0] == "tags_file":
+            return ["user.git.tag", "user.git.date"]
+        return []
+
+    # --- Read-only: all mutations return EROFS ---
+
+    def _readonly(self, *args, **kwargs):
+        raise FuseOSError(errno.EROFS)
+
+    write = create = mkdir = unlink = rmdir = rename = _readonly
+    chmod = chown = truncate = symlink = link = utimens = _readonly
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Mount git history as a read-only FUSE filesystem"
+    )
+    parser.add_argument("repo", help="Path to the git repository")
+    parser.add_argument("mountpoint", help="Where to mount the filesystem")
+    parser.add_argument(
+        "-f", "--foreground", action="store_true", help="Run in foreground"
+    )
+    args = parser.parse_args()
+
+    repo = os.path.realpath(args.repo)
+    mountpoint = os.path.realpath(args.mountpoint)
+
+    if not os.path.isdir(os.path.join(repo, ".git")):
+        print(f"Error: {repo} is not a git repository")
+        raise SystemExit(1)
+
+    os.makedirs(mountpoint, exist_ok=True)
+
+    print(f"Mounting git versions of {repo} at {mountpoint}")
+    if not args.foreground:
+        print("Running in background. Unmount with: fusermount -u", mountpoint)
+
+    FUSE(
+        GitVersionsFS(repo),
+        mountpoint,
+        foreground=args.foreground,
+        ro=True,
+        allow_other=False,
+        nothreads=True,
+    )
+
+
+if __name__ == "__main__":
+    main()
